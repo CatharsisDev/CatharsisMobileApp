@@ -13,6 +13,7 @@ import '../subscription_plans/subscription_plans_page.dart';
 import '../tutorial_page/tutorial_page.dart';
 import 'package:catharsis_cards/services/account_deletion_service.dart';
 import '../../provider/streak_provider.dart';
+import 'daily_question_settings_page.dart';
 
 class SettingsMenuPage extends ConsumerWidget {
   const SettingsMenuPage({Key? key}) : super(key: key);
@@ -120,6 +121,24 @@ class SettingsMenuPage extends ConsumerWidget {
                         },
                       ),
                       
+                      SizedBox(height: 16),
+
+                      // Question of the day (daily notification)
+                      _buildSettingsItem(
+                        context: context,
+                        theme: theme,
+                        icon: Icons.wb_sunny_outlined,
+                        title: 'Question of the day',
+                        onTap: () {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (context) => const DailyQuestionSettingsPage(),
+                            ),
+                          );
+                        },
+                      ),
+
                       SizedBox(height: 16),
 
                       // Account Settings (visible only for email/password users)

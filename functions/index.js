@@ -177,3 +177,172 @@ Return only the questions, one per line, with no numbering, intro, or extra text
 
     return { questions };
   });
+
+// ── Question of the day ─────────────────────────────────────────────────────
+// One fresh, AI-generated question per calendar day — the same for every user.
+//
+// Stored in Firestore as dailyQuestions/{YYYY-MM-DD} = { text, category,
+// createdAt }. Once a day's question exists it never changes, so everyone
+// sees the same one. Questions are generated on demand: the app asks for the
+// next 14 days (it schedules notifications that far ahead), and any day that
+// doesn't have a question yet is generated in a single OpenAI call. In
+// practice the first user each day triggers generation of one new day.
+
+const admin = require('firebase-admin');
+if (!admin.apps.length) admin.initializeApp();
+
+const DAILY_COLLECTION = 'dailyQuestions';
+const DAILY_MAX_DAYS = 14;
+const DAILY_CATEGORIES = [
+  'Love and Intimacy',
+  'Spirituality',
+  'Society',
+  'Interactions and Relationships',
+  'Personal Development',
+];
+const DATE_KEY = /^\d{4}-\d{2}-\d{2}$/;
+
+function utcMsFromKey(key) {
+  const [y, m, d] = key.split('-').map(Number);
+  return Date.UTC(y, m - 1, d);
+}
+
+function keyFromUtcMs(ms) {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+/** Rotates categories day by day so the week covers all of them. */
+function categoryForKey(key) {
+  const day = Math.round((utcMsFromKey(key) - Date.UTC(2026, 0, 1)) / 86400000);
+  return DAILY_CATEGORIES[((day % DAILY_CATEGORIES.length) + DAILY_CATEGORIES.length) % DAILY_CATEGORIES.length];
+}
+
+/** Generates one question per entry in `days` ([{ key, category }]). */
+async function generateDailyQuestions(apiKey, days, avoid) {
+  const list = days.map((d, i) => `${i + 1}. ${d.category}`).join('\n');
+  const avoidText = avoid.length
+    ? `\nDo NOT repeat or closely paraphrase any of these recent questions:\n${avoid.map(q => `- ${q}`).join('\n')}\n`
+    : '';
+  const prompt = `You write the "Question of the Day" for Catharsis, a self-reflection app.
+Write exactly ${days.length} questions, one for each category below, in the same order:
+${list}
+
+Each question must be fresh, deep, and thought-provoking, invite honest self-reflection, and be answerable by anyone.
+Keep each under 16 words. Phrase it in the second person ("you", "your"); never use "I", "my" or "me".
+Every question must be one complete sentence on a single line, ending with a question mark.
+${avoidText}
+Return only the ${days.length} questions, one per line, in order, with no numbering, category names, intro, or extra text.`;
+
+  const response = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: 'gpt-6-luna', // see note in generateQuestions above
+      messages: [{ role: 'user', content: prompt }],
+      reasoning_effort: 'none',
+      max_completion_tokens: 1200,
+    }),
+  });
+  if (!response.ok) {
+    const body = await response.text().catch(() => '');
+    throw new Error(`OpenAI returned ${response.status}: ${body}`);
+  }
+  const json = await response.json();
+  const choice = json.choices?.[0];
+  let lines = (choice?.message?.content ?? '').split('\n').map(cleanQuestion).filter(l => l.length > 0);
+  if (choice?.finish_reason === 'length' && lines.length > 0) lines = lines.slice(0, -1);
+  // Keep order (line i belongs to day i); invalid lines leave that day empty
+  // so it's simply generated again on the next request.
+  return days.map((d, i) => {
+    const text = lines[i];
+    return text && isValidQuestion(text) ? { ...d, text } : null;
+  });
+}
+
+/**
+ * Returns the question of the day for `days` consecutive dates starting at
+ * `from` (the caller's local date), generating any that don't exist yet.
+ *
+ * Request:  { from: 'YYYY-MM-DD', days?: number (1–14) }
+ * Response: { questions: [{ date, text, category }] }  — dates without a
+ *           question (generation failed) are omitted; the app retries later.
+ */
+exports.getDailyQuestions = functions
+  .runWith({ secrets: [OPENAI_API_KEY_SECRET], timeoutSeconds: 60 })
+  .https.onCall(async (data, context) => {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'You must be signed in.');
+    }
+
+    const from = typeof data?.from === 'string' ? data.from : '';
+    if (!DATE_KEY.test(from)) {
+      throw new functions.https.HttpsError('invalid-argument', 'from must be YYYY-MM-DD.');
+    }
+    // Local dates are at most ±14 h from UTC — reject anything further away
+    // so nobody can make us generate questions for arbitrary dates.
+    const todayUtc = utcMsFromKey(keyFromUtcMs(Date.now()));
+    if (Math.abs(utcMsFromKey(from) - todayUtc) > 86400000) {
+      throw new functions.https.HttpsError('invalid-argument', 'from must be today.');
+    }
+    const days = Math.min(Math.max(parseInt(data?.days) || DAILY_MAX_DAYS, 1), DAILY_MAX_DAYS);
+
+    const db = admin.firestore();
+    const keys = Array.from({ length: days }, (_, i) => keyFromUtcMs(utcMsFromKey(from) + i * 86400000));
+    const refs = keys.map(k => db.collection(DAILY_COLLECTION).doc(k));
+    const snaps = await db.getAll(...refs);
+
+    const result = {};
+    const missing = [];
+    snaps.forEach((snap, i) => {
+      if (snap.exists) result[keys[i]] = snap.data();
+      else missing.push({ key: keys[i], category: categoryForKey(keys[i]) });
+    });
+
+    if (missing.length > 0) {
+      const apiKey = process.env.OPENAI_API_KEY;
+      if (!apiKey) {
+        console.error('[getDailyQuestions] OPENAI_API_KEY secret not available');
+      } else {
+        try {
+          // Recent questions, so the model doesn't repeat itself.
+          const recentSnap = await db.collection(DAILY_COLLECTION)
+            .orderBy('createdAt', 'desc').limit(40).get();
+          const avoid = [
+            ...recentSnap.docs.map(d => d.get('text')),
+            ...Object.values(result).map(q => q.text),
+          ].filter(Boolean);
+
+          const generated = await generateDailyQuestions(apiKey, missing, avoid);
+          for (const g of generated) {
+            if (!g) continue;
+            const doc = {
+              text: g.text,
+              category: g.category,
+              createdAt: admin.firestore.FieldValue.serverTimestamp(),
+            };
+            try {
+              // create() fails if another request wrote this day first —
+              // then that version wins, so every user gets the same question.
+              await db.collection(DAILY_COLLECTION).doc(g.key).create(doc);
+              result[g.key] = doc;
+            } catch (e) {
+              const existing = await db.collection(DAILY_COLLECTION).doc(g.key).get();
+              if (existing.exists) result[g.key] = existing.data();
+            }
+          }
+          console.log(`[getDailyQuestions] Generated ${generated.filter(Boolean).length}/${missing.length} day(s)`);
+        } catch (e) {
+          console.error('[getDailyQuestions] Generation failed:', e);
+        }
+      }
+    }
+
+    return {
+      questions: keys
+        .filter(k => result[k]?.text)
+        .map(k => ({ date: k, text: result[k].text, category: result[k].category })),
+    };
+  });

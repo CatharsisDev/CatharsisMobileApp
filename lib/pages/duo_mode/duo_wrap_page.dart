@@ -162,7 +162,8 @@ class _WrapSlideShowState extends State<_WrapSlideShow>
 
       await SharePlus.instance.share(
         ShareParams(
-          files: [XFile(file.path)],
+          files: [XFile(file.path, mimeType: 'image/png')],
+          text: _shareCaption(widget.session),
           sharePositionOrigin: origin,
         ),
       );
@@ -171,6 +172,19 @@ class _WrapSlideShowState extends State<_WrapSlideShow>
     } finally {
       if (mounted) setState(() => _isCapturing = false);
     }
+  }
+
+  /// Caption sent along with the shared recap slide, e.g.
+  /// "We matched on 7 of 10 questions in Catharsis Circle ✨ ...".
+  /// Skipped cards don't count towards the total.
+  static String _shareCaption(DuoSession session) {
+    final played = session.cards.where((c) => !c.isSkipped).length;
+    final matched = session.matchedCards.length;
+    final who = session.joinedCount > 2 ? 'Our circle' : 'We';
+    final stat = played > 0
+        ? '$who matched on $matched of $played questions in Catharsis Circle ✨'
+        : '$who just played Catharsis Circle ✨';
+    return '$stat\nHow well do you know your people? https://catharsis.cards';
   }
 
   static List<_SlideData> _buildSlides(DuoSession session) {

@@ -33,7 +33,6 @@ import '/pages/home_page/home_page_widget.dart';
 import '/pages/liked_cards/liked_cards_widget.dart';
 import 'app_router.dart' as app_router;
 import 'package:google_mobile_ads/google_mobile_ads.dart';
-import 'package:google_sign_in/google_sign_in.dart';
 import 'package:flutter/services.dart';
 import 'provider/reflection_provider.dart';
 import 'services/duo_questions_service.dart';

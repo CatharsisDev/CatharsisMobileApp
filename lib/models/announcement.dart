@@ -20,6 +20,20 @@ class Announcement {
 /// Add a new entry here whenever you ship a notable update.
 final List<Announcement> kAnnouncements = [
   Announcement(
+    id: 'qotd_and_sharing_v1',
+    emoji: '☀️',
+    title: 'Question of the Day',
+    subtitle: 'A new question every day — and new ways to share.',
+    date: DateTime(2026, 12, 1),
+    body:
+        'Every day you\'ll now get one thought-provoking question as a notification. '
+        'Tap it to write a reflection or share it with someone you\'d love to hear answer it. '
+        'You can choose the time (or turn it off) under Settings → Question of the day.\n\n'
+        'Sharing also got an upgrade: any card now turns into a beautiful story-sized image, '
+        'ready for Instagram or WhatsApp. And after a Circle session, your recap shares '
+        'with how many questions you matched on.\n\n',
+  ),
+  Announcement(
     id: 'circle_mode_v1',
     emoji: '⭕',
     title: 'Introducing Circle',

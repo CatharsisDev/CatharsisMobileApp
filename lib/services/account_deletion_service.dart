@@ -4,7 +4,7 @@ import 'package:catharsis_cards/questions_model.dart';
 import 'package:catharsis_cards/services/user_behavior_service.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:google_sign_in/google_sign_in.dart';
+import 'auth_service.dart' show GoogleAuthHelper;
 import 'package:sign_in_with_apple/sign_in_with_apple.dart';
 import 'package:crypto/crypto.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -511,22 +511,13 @@ class AccountDeletionService {
     _showLoadingDialog(context, 'Re-authenticating with Google...');
 
     try {
-      final googleSignIn = GoogleSignIn(scopes: ['email']);
-      await googleSignIn.signOut();
-      
-      final googleUser = await googleSignIn.signIn();
-      if (googleUser == null) {
+      final credential = await GoogleAuthHelper.getCredential();
+      if (credential == null) {
         throw FirebaseAuthException(
           code: 'cancelled',
           message: 'Google sign-in cancelled.',
         );
       }
-
-      final googleAuth = await googleUser.authentication;
-      final credential = GoogleAuthProvider.credential(
-        accessToken: googleAuth.accessToken,
-        idToken: googleAuth.idToken,
-      );
 
       await _auth.currentUser!.reauthenticateWithCredential(credential);
       _dismissDialog(context);

@@ -21,6 +21,74 @@ import 'package:flutter/services.dart';
 ///
 /// On sign-out, all local user data (Hive boxes, SharedPreferences user keys) is cleared
 /// so the next user who signs in starts with a clean slate.
+/// Google Sign-In (google_sign_in 7.x).
+///
+/// 7.x is required for the iOS UIScene lifecycle (Xcode 27 / iOS 27): the
+/// older 6.x plugin can't find a window to present the Google sheet under
+/// scenes, so sign-in silently hangs. Used by both login and the
+/// re-authentication step of account deletion.
+class GoogleAuthHelper {
+  GoogleAuthHelper._();
+
+  /// Web OAuth client ID (client_type 3 in google-services.json). Android's
+  /// Credential Manager needs it to return an ID token for Firebase.
+  static const String _androidServerClientId =
+      '40399565067-on8lj92k6b38a2ffsiefkcb9pufb97rl.apps.googleusercontent.com';
+
+  static Future<void>? _initialization;
+
+  /// GoogleSignIn.instance must be initialised exactly once per app run.
+  /// On iOS the client ID comes from GIDClientID in Info.plist.
+  static Future<void> ensureInitialized() {
+    return _initialization ??= GoogleSignIn.instance.initialize(
+      serverClientId: Platform.isAndroid ? _androidServerClientId : null,
+    );
+  }
+
+  /// Shows the Google account picker and returns a Firebase credential,
+  /// or null if the user cancelled.
+  static Future<OAuthCredential?> getCredential() async {
+    await ensureInitialized();
+    // Sign out first so the account picker always appears (lets users switch).
+    try {
+      await GoogleSignIn.instance.signOut();
+    } catch (_) {}
+
+    try {
+      final account =
+          await GoogleSignIn.instance.authenticate(scopeHint: const ['email']);
+      final idToken = account.authentication.idToken;
+      if (idToken == null) {
+        throw FirebaseAuthException(
+          code: 'missing-id-token',
+          message: 'Google did not return an ID token.',
+        );
+      }
+      return GoogleAuthProvider.credential(idToken: idToken);
+    } on GoogleSignInException catch (e) {
+      if (e.code == GoogleSignInExceptionCode.canceled) return null;
+      print('Google Sign-In error: ${e.code} - ${e.description}');
+      rethrow;
+    }
+  }
+
+  /// Disconnects the Google account from the app (falls back to sign-out).
+  static Future<void> signOut() async {
+    await ensureInitialized();
+    try {
+      await GoogleSignIn.instance.disconnect();
+      print('Disconnected from Google');
+    } catch (e) {
+      try {
+        await GoogleSignIn.instance.signOut();
+        print('Signed out from Google');
+      } catch (e) {
+        print('Error signing out from Google: $e');
+      }
+    }
+  }
+}
+
 class AuthService {
   AuthService();
 
@@ -31,7 +99,6 @@ class AuthService {
       'https://catharsiscards.firebaseapp.com/__/auth/handler';
 
   final FirebaseAuth _auth = FirebaseAuth.instance;
-  final GoogleSignIn _googleSignIn = GoogleSignIn();
 
   /// Expose the Firebase auth state changes stream
   Stream<User?> get authStateChanges => _auth.authStateChanges();
@@ -89,20 +156,11 @@ class AuthService {
   /// so the user can switch accounts rather than auto-resuming the last session.
   Future<UserCredential?> signInWithGoogle() async {
     try {
-      await _googleSignIn.signOut(); // force account picker
-      final GoogleSignInAccount? googleUser = await _googleSignIn.signIn();
-
-      if (googleUser == null) {
+      final credential = await GoogleAuthHelper.getCredential();
+      if (credential == null) {
         print('Google Sign-In cancelled by user');
         return null;
       }
-
-      final GoogleSignInAuthentication googleAuth = await googleUser.authentication;
-
-      final credential = GoogleAuthProvider.credential(
-        accessToken: googleAuth.accessToken,
-        idToken: googleAuth.idToken,
-      );
 
       final UserCredential result = await _auth.signInWithCredential(credential);
       await _handleFirstLogin(result);
@@ -379,18 +437,7 @@ class AuthService {
     }
 
     // Sign out from Google
-    try {
-      await _googleSignIn.disconnect();
-      print('Disconnected from Google');
-    } catch (e) {
-      print('Error disconnecting from Google: $e');
-      try {
-        await _googleSignIn.signOut();
-        print('Signed out from Google');
-      } catch (e) {
-        print('Error signing out from Google: $e');
-      }
-    }
+    await GoogleAuthHelper.signOut();
 
     // Sign out from Firebase
     await _auth.signOut();

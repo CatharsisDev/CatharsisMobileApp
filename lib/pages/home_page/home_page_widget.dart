@@ -1,6 +1,4 @@
-import 'dart:ui' as ui;
 import 'dart:io';
-import 'package:path_provider/path_provider.dart';
 import 'package:catharsis_cards/provider/theme_provider.dart';
 import 'package:catharsis_cards/question_categories.dart';
 import 'package:catharsis_cards/services/user_behavior_service.dart';
@@ -20,7 +18,6 @@ import 'package:catharsis_cards/questions_model.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart';
 import 'package:go_router/go_router.dart';
-import 'package:share_plus/share_plus.dart';
 import 'package:catharsis_cards/services/ad_service.dart';
 import 'package:catharsis_cards/services/subscription_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -37,6 +34,8 @@ import '../../services/streak_service.dart';
 import '../streak_page/streak_page.dart';
 import '../../provider/reflection_provider.dart';
 import '../../components/reflection_bottom_sheet.dart';
+import '../../services/share_image_service.dart';
+import '../../components/daily_question_sheet.dart';
 
 class HomePageWidget extends ConsumerStatefulWidget {
   const HomePageWidget({Key? key}) : super(key: key);
@@ -92,10 +91,26 @@ class _HomePageWidgetState extends ConsumerState<HomePageWidget>
   @override
   bool get wantKeepAlive => true;
 
+  /// Re-checks for a tapped "Question of the day" notification whenever the
+  /// app returns to the foreground.
+  AppLifecycleListener? _lifecycleListener;
+
   @override
   void initState() {
     super.initState();
     _cardController = CardSwiperController();
+
+    NotificationService.dailyQuestionTapped.addListener(_onDailyQuestionTapped);
+    _lifecycleListener = AppLifecycleListener(
+      onResume: () {
+        // The tap callback can arrive slightly after the resume event, so
+        // check now and once more shortly after.
+        if (mounted) _checkDailyQuestionPending();
+        Future.delayed(const Duration(milliseconds: 1200), () {
+          if (mounted) _checkDailyQuestionPending();
+        });
+      },
+    );
 
     _handController = AnimationController(
       duration: const Duration(seconds: 2),
@@ -177,6 +192,13 @@ class _HomePageWidgetState extends ConsumerState<HomePageWidget>
         }
       });
 
+      // Opened from a "Question of the day" notification → show that question.
+      Future.delayed(const Duration(milliseconds: 1400), () {
+        if (mounted) {
+          _checkDailyQuestionPending();
+        }
+      });
+
       // Check and show promotion after a delay (let the app settle)
       Future.delayed(const Duration(seconds: 2), () {
         if (mounted) {
@@ -186,6 +208,11 @@ class _HomePageWidgetState extends ConsumerState<HomePageWidget>
 
       // Announcement popup first, subscription offer only after it closes.
       Future.delayed(const Duration(milliseconds: 1500), () async {
+        if (!mounted) return;
+        // Let the Question of the day panel go first; don't stack popups.
+        while (_showingDailyQuestion && mounted) {
+          await Future.delayed(const Duration(milliseconds: 300));
+        }
         if (!mounted) return;
         await _showUnseenAnnouncementIfAny();
         if (!mounted) return;
@@ -230,8 +257,12 @@ class _HomePageWidgetState extends ConsumerState<HomePageWidget>
     final subscriptionService = ref.read(subscriptionServiceProvider);
     final isPremium = subscriptionService.isPremium.value;
 
-    // Fixed daily reminders at 07:00 and 22:00 — always on.
+    // Fixed daily reminders at 07:00 and 22:00 (07:00 is replaced by the
+    // Question of the day while that's enabled).
     await NotificationService.scheduleFixedStreakReminders();
+
+    // Question of the day — next 14 days, same question for every user.
+    await NotificationService.scheduleDailyQuestions();
 
     // Urgency "last chance" notification — only for unprotected users.
     final freezes = ref.read(streakProvider).freezesAvailable;
@@ -254,6 +285,33 @@ class _HomePageWidgetState extends ConsumerState<HomePageWidget>
       await NotificationService.scheduleFlashSaleNotification();
     } else {
       await NotificationService.cancelFlashSaleNotification();
+    }
+  }
+
+  bool _showingDailyQuestion = false;
+
+  void _onDailyQuestionTapped() {
+    if (NotificationService.dailyQuestionTapped.value != null && mounted) {
+      _checkDailyQuestionPending();
+    }
+  }
+
+  /// Shows the question from a tapped "Question of the day" notification.
+  Future<void> _checkDailyQuestionPending() async {
+    if (_showingDailyQuestion || !mounted) return;
+    // Claim the flag before awaiting, so a tap callback and a resume
+    // callback arriving together can't open two sheets.
+    _showingDailyQuestion = true;
+    try {
+      final question = await NotificationService.consumeDailyQuestionPending();
+      if (question == null || !mounted) return;
+      debugPrint('[QOTD] Showing question of the day: ${question.text}');
+      await NotificationService.markDailyQuestionShown();
+      await showDailyQuestionSheet(context, ref, question);
+    } catch (e, st) {
+      debugPrint('[QOTD] Failed to show question of the day: $e\n$st');
+    } finally {
+      _showingDailyQuestion = false;
     }
   }
 
@@ -460,6 +518,8 @@ Future<void> _promptNotificationsOnce() async {
 
   @override
   void dispose() {
+    NotificationService.dailyQuestionTapped.removeListener(_onDailyQuestionTapped);
+    _lifecycleListener?.dispose();
     _cardController.dispose();
     _handController.dispose();
     _heartFillController.dispose();
@@ -538,92 +598,30 @@ Future<void> _promptNotificationsOnce() async {
     );
   }
 
+  /// Shares the current card as a story-sized image (see ShareImageService).
   Future<void> _captureAndShareCard() async {
-    try {
-      // capture current card as image
-      final boundary = _cardBoundaryKey.currentContext!
-          .findRenderObject() as RenderRepaintBoundary;
-      final cardImage = await boundary.toImage(
-        pixelRatio: ui.window.devicePixelRatio,
-      );
+    final questions = _cachedQuestions;
+    if (questions == null || questions.isEmpty) return;
+    final question = questions[_currentCardIndex % questions.length];
 
-      // crop a bit from the top and adjust logo position
-      final double cropTop = cardImage.height * 0.1;
-      final double outputHeight = cardImage.height - cropTop;
-      final recorder = ui.PictureRecorder();
-      final canvas = Canvas(
-        recorder,
-        Rect.fromLTWH(0, 0, cardImage.width.toDouble(), outputHeight.toDouble()),
-      );
-      // shift the card up to crop off the top
-      canvas.translate(0, -cropTop);
-      canvas.drawImage(cardImage, Offset.zero, Paint());
-
-      // load raw logo bytes and decode at full resolution
-      final logoData = await rootBundle.load('assets/images/catharsis_word_only.png');
-      final logoCodec = await ui.instantiateImageCodec(logoData.buffer.asUint8List());
-      final logoFrame = await logoCodec.getNextFrame();
-      final logoImage = logoFrame.image;
-      // compute scaled dimensions preserving aspect ratio
-      final logoWidth = cardImage.width * 0.7;
-      final aspectRatio = logoImage.height / logoImage.width;
-      final logoHeight = logoWidth * aspectRatio;
-      // position logo a bit higher and account for cropped top
-      final dx = (cardImage.width - logoWidth) / 2;
-      final dy = outputHeight - 40 /* bottom padding */ - -150 /* gap below chip */ - logoHeight;
-      final dstRect = Rect.fromLTWH(dx, dy, logoWidth, logoHeight);
-      // draw the scaled logo
-      canvas.drawImageRect(
-        logoImage,
-        Rect.fromLTWH(0, 0, logoImage.width.toDouble(), logoImage.height.toDouble()),
-        dstRect,
-        Paint(),
-      );
-
-      final picture = recorder.endRecording();
-      final combinedImage = await picture.toImage(
-        cardImage.width,
-        outputHeight.toInt(),
-      );
-      final byteData = await combinedImage.toByteData(
-        format: ui.ImageByteFormat.png,
-      );
-      final pngBytes = byteData!.buffer.asUint8List();
-
-      // write to temporary file and share
-      final tempDir = await getTemporaryDirectory();
-      final file = await File('${tempDir.path}/card_share.png')
-          .writeAsBytes(pngBytes);
-
-      // Determine a popover anchor rect for iPad (required) and harmless on iPhone.
-      Rect originRect;
-      final RenderBox? buttonBox =
-          _shareButtonKey.currentContext?.findRenderObject() as RenderBox?;
-      if (buttonBox != null && buttonBox.hasSize) {
-        final Offset topLeft = buttonBox.localToGlobal(Offset.zero);
-        originRect = Rect.fromLTWH(
-          topLeft.dx,
-          topLeft.dy,
-          buttonBox.size.width,
-          buttonBox.size.height,
-        );
-      } else {
-        // Fallback: tiny rect at screen center so it's within the screen bounds.
-        final Size screenSize = MediaQuery.of(context).size;
-        originRect = Rect.fromCenter(
+    // Anchor for the iPad share popover (required there, harmless on iPhone).
+    final screenSize = MediaQuery.of(context).size;
+    final origin = ShareImageService.originFromKey(_shareButtonKey) ??
+        Rect.fromCenter(
           center: Offset(screenSize.width / 2, screenSize.height / 2),
           width: 1,
           height: 1,
         );
-      }
 
-      await Share.shareXFiles(
-        [XFile(file.path)],
-        text: 'Check out this catharsis card!',
-        sharePositionOrigin: originRect,
+    try {
+      HapticFeedback.lightImpact();
+      await ShareImageService.shareQuestion(
+        question,
+        origin: origin,
+        palette: SharePalette.fromTheme(Theme.of(context)),
       );
     } catch (e) {
-      print('Error sharing card image with logo: $e');
+      debugPrint('Error sharing card image: $e');
     }
   }
 

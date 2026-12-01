@@ -2,7 +2,7 @@ name: catharsis_cards
 description: "A new Flutter project."
 publish_to: 'none'
 
-version: 3.0.3+61
+version: 3.1.0+62
 
 environment:
   # Minimum SDKs containing the eMudhra TLS security fix.
@@ -62,7 +62,7 @@ dependencies:
   
 
   # Authentication
-  google_sign_in: ^6.1.5
+  google_sign_in: ^7.2.0  # 7.x required for iOS UIScene (Xcode 27)
   sign_in_with_apple: ^7.0.1
 
   
